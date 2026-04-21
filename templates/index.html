@@ -1,0 +1,410 @@
+<!DOCTYPE html>
+<html>
+<head>
+<title>Secure Chat</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+
+<body>
+
+<!-- LEFT SIDEBAR -->
+<div class="sidebar">
+
+  <h3 id="formTitle">Login</h3>
+
+  <div id="authSection">
+    <div id="loginForm">
+      <input id="loginUsername" placeholder="Username" autocomplete="username"><br><br>
+      <input id="loginPassword" type="password" placeholder="Password" autocomplete="current-password"><br><br>
+      <button onclick="login()">Login</button>
+      <p onclick="showRegister()" style="cursor:pointer; color:#38bdf8;">New user? Register</p>
+    </div>
+
+    <div id="registerForm" style="display:none;">
+      <input id="regUsername" placeholder="Username" autocomplete="username"><br><br>
+      <input id="regPassword" type="password" placeholder="Password" autocomplete="new-password"><br><br>
+      <button onclick="register()">Register</button>
+      <p onclick="showLogin()" style="cursor:pointer; color:#38bdf8;">Already have an account? Login</p>
+    </div>
+  </div>
+
+  <div id="profileSection" style="display:none;">
+    <h4>👤 <span id="profileName"></span></h4>
+    <button onclick="logout()" style="background:red;color:white;">Logout</button>
+  </div>
+
+  <p id="status" style="color:lightgreen;"></p>
+
+  <hr>
+  <div id="usersSection" style="display:none;">
+    <h3>Online Users</h3>
+    <div id="users"></div>
+  </div>
+
+</div>
+
+<!-- CHAT -->
+<div class="chat-container">
+  <div class="chat-header">
+    <span id="chatTitle">Select a user</span>
+    <button onclick="closeChat()" style="float:right; background:red; color:white; border:none; padding:5px; cursor:pointer;">❌</button>
+  </div>
+  <div class="chat-box" id="chat"></div>
+  <div id="typingIndicator" class="typing-indicator"></div>
+  <div class="input-box" id="chatInput" style="display:none;">
+    <input id="message" placeholder="Type a message">
+    <button onclick="send()">Send</button>
+  </div>
+</div>
+
+<!-- ENCRYPTION PANEL -->
+<div class="crypto-panel">
+  <h3>🔐 Encryption Log</h3>
+  <div id="crypto"></div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/crypto-js/4.2.0/crypto-js.min.js"></script>
+<script src="https://cdn.socket.io/4.0.0/socket.io.min.js"></script>
+<script>
+
+// ── socket + state ─────────────────────────────────────────────────────────
+var socket      = io(window.location.origin);
+var myUsername  = "";
+var currentUser = "";
+var unread      = {};
+var usersList   = [];
+var loggedIn    = false;
+var pending     = [];   // messages buffered before auth completes
+var broadcastHistory = []; // stores group messages for current session
+
+// ── tiny helpers ───────────────────────────────────────────────────────────
+function $id(id) { return document.getElementById(id); }
+function scrollChat() { let c=$id("chat"); c.scrollTop=c.scrollHeight; }
+function escapeHtml(s) {
+  return s.replace(/&/g,"&amp;").replace(/</g,"&lt;")
+          .replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/'/g,"&#039;");
+}
+
+// ── forms ──────────────────────────────────────────────────────────────────
+function showRegister() {
+  $id("loginForm").style.display="none";
+  $id("registerForm").style.display="block";
+  $id("formTitle").innerText="Register";
+}
+function showLogin() {
+  $id("registerForm").style.display="none";
+  $id("loginForm").style.display="block";
+  $id("formTitle").innerText="Login";
+}
+
+// ── auth actions ───────────────────────────────────────────────────────────
+function register() {
+  var u = $id("regUsername").value.trim();
+  var p = $id("regPassword").value;
+  if (!u || !p) { $id("status").innerText="❌ Fill in all fields"; return; }
+  socket.emit('register', { username: u, password: p });
+}
+
+function login() {
+  if (loggedIn) { $id("status").innerText="❌ Already logged in"; return; }
+  var u = $id("loginUsername").value.trim();
+  var p = $id("loginPassword").value;
+  if (!u || !p) { $id("status").innerText="❌ Fill in all fields"; return; }
+  socket.emit('login', { username: u, password: p });
+}
+
+function logout() { location.reload(); }
+
+// ── chat UI helpers ────────────────────────────────────────────────────────
+function closeChat() {
+  currentUser="";
+  $id("chat").innerHTML="";
+  $id("crypto").innerHTML="";
+  $id("chatTitle").innerText="Select a user";
+  $id("chatInput").style.display="none";
+  $id("typingIndicator").style.opacity="0";
+}
+
+// ── auth response ──────────────────────────────────────────────────────────
+socket.on('auth', data => {
+  $id("status").innerText = data.msg;
+  if (data.msg.includes("Registered")) { showLogin(); return; }
+  if (data.msg.includes("Welcome") && data.username) {
+    loggedIn   = true;
+    myUsername = data.username;
+    $id("usersSection").style.display   = "block";
+    $id("authSection").style.display    = "none";
+    $id("profileSection").style.display = "block";
+    $id("profileName").innerText        = myUsername;
+    // flush buffered messages
+    pending.forEach(d => handleReceive(d));
+    pending = [];
+  }
+});
+
+// ── users ──────────────────────────────────────────────────────────────────
+socket.on('users', users => { usersList=users; renderUsers(); });
+
+function renderUsers() {
+  let div=$id("users"); div.innerHTML="";
+
+  // ── Broadcast Channel (always at top) ──
+  let bc=document.createElement("div");
+  bc.className="user broadcast-user" + (currentUser==="__broadcast__" ? " active-user" : "");
+  let bcCnt=unread["__broadcast__"]||0;
+  bc.innerHTML=`🌐 Broadcast Channel ${bcCnt?`<span class="badge">${bcCnt}</span>`:""}`;
+  bc.onclick=()=>{
+    currentUser="__broadcast__"; unread["__broadcast__"]=0;
+    $id("chatTitle").innerText="🌐 Broadcast Channel";
+    $id("chat").innerHTML=""; $id("crypto").innerHTML="";
+    $id("chatInput").style.display="flex";
+    $id("typingIndicator").style.opacity="0";
+    renderUsers();
+    
+    // Render session-scoped broadcast history
+    for (let msg of broadcastHistory) {
+      showMsg(msg);
+      showCrypto(msg);
+    }
+    scrollChat();
+  };
+  div.appendChild(bc);
+
+  // ── Individual users ──
+  let any=false;
+  usersList.forEach(u => {
+    if (u===myUsername) return;
+    any=true;
+    let el=document.createElement("div");
+    el.className="user" + (currentUser===u ? " active-user" : "");
+    let cnt=unread[u]||0;
+    el.innerHTML=`🟢 ${escapeHtml(u)} ${cnt?`<span class="badge">${cnt}</span>`:""}`;
+    el.onclick=()=>{
+      currentUser=u; unread[u]=0;
+      $id("chatTitle").innerText="Chat with "+u;
+      $id("chat").innerHTML=""; $id("crypto").innerHTML="";
+      $id("chatInput").style.display="flex";
+      renderUsers();
+      socket.emit('load_history',{with:u});
+    };
+    div.appendChild(el);
+  });
+  if (!any) {
+    let p=document.createElement("p");
+    p.style.opacity="0.6"; p.innerText="No other users online";
+    div.appendChild(p);
+  }
+}
+
+// ── load history ───────────────────────────────────────────────────────────
+socket.on('chat_history', msgs => {
+  $id("chat").innerHTML=""; $id("crypto").innerHTML="";
+  for (let msg of msgs) {
+    const keyHex = msg.enc_key;
+    if (!msg.encrypted || !keyHex) continue;
+    const decrypted = safeDecrypt(msg.encrypted, keyHex);
+    if (decrypted===null) continue;
+    const integrity = sha256(decrypted)===msg.hash;
+    showMsg({...msg, decrypted, integrity});
+    showCrypto(msg);
+  }
+  scrollChat();
+});
+
+// ── send ───────────────────────────────────────────────────────────────────
+function send() {
+  let box=$id("message"), msg=box.value.trim();
+  if (!msg||!currentUser) return;
+  if (currentUser==="__broadcast__") {
+    socket.emit('send_group_message', { message: msg });
+  } else {
+    socket.emit('send_message',{ from: myUsername, to: currentUser, message: msg });
+  }
+  box.value=""; box.focus();
+}
+
+// ── receive ────────────────────────────────────────────────────────────────
+socket.on('receive', data => {
+  if (!myUsername) { pending.push(data); return; }
+  handleReceive(data);
+});
+
+function handleReceive(data) {
+  const keyHex = data.enc_key;
+
+  if (!data.encrypted || !keyHex) {
+    console.error("[RECV] MISSING encrypted or enc_key! Payload:", data);
+    return;
+  }
+
+  const decrypted = safeDecrypt(data.encrypted, keyHex);
+  if (decrypted===null) return;
+
+  const integrity = sha256(decrypted)===data.hash;
+  const full      = {...data, decrypted, integrity};
+  const isMine    = data.from===myUsername;
+  const isForMe   = data.to===myUsername;
+  if (!isMine && !isForMe) return;
+
+  const other = isMine ? data.to : data.from;
+
+  if (currentUser===other) {
+    showMsg(full); showCrypto(full); scrollChat();
+  } else if (isForMe) {
+    unread[other]=(unread[other]||0)+1; renderUsers();
+  }
+}
+
+// ── group receive (broadcast channel) ──────────────────────────────────────
+socket.on('group_receive', data => {
+  if (!myUsername) return;
+  const keyHex = data.enc_key;
+  if (!data.encrypted || !keyHex) return;
+
+  const decrypted = safeDecrypt(data.encrypted, keyHex);
+  if (decrypted===null) return;
+
+  const integrity = sha256(decrypted)===data.hash;
+  const full = {...data, decrypted, integrity, group: true};
+  
+  // Save to session history so it persists when switching chats
+  broadcastHistory.push(full);
+
+  if (currentUser==="__broadcast__") {
+    showMsg(full); showCrypto(full); scrollChat();
+  } else {
+    unread["__broadcast__"]=(unread["__broadcast__"]||0)+1;
+    renderUsers();
+  }
+});
+
+// ── typing ─────────────────────────────────────────────────────────────────
+let tyTimer;
+socket.on('typing', data => {
+  if (data.from!==currentUser) return;
+  let el=$id("typingIndicator");
+  el.innerHTML=data.from+" is typing <span class='dots'>...</span>";
+  el.style.opacity="1";
+  clearTimeout(tyTimer);
+  tyTimer=setTimeout(()=>{ el.style.opacity="0"; },1500);
+});
+
+// ── crypto helpers (CryptoJS — works on HTTP, no HTTPS required) ──────────
+function sha256(message) {
+  return CryptoJS.SHA256(message).toString(CryptoJS.enc.Hex);
+}
+
+function safeDecrypt(encryptedBase64, keyHex) {
+  try {
+    if (!encryptedBase64) throw new Error("encryptedBase64 is empty/null");
+    if (!keyHex)          throw new Error("keyHex is empty/null");
+
+    // Parse the base64 data (IV + ciphertext)
+    var rawWords  = CryptoJS.enc.Base64.parse(encryptedBase64);
+
+    // Extract IV (first 16 bytes = 4 words) and ciphertext (rest)
+    var iv         = CryptoJS.lib.WordArray.create(rawWords.words.slice(0, 4), 16);
+    var ciphertext = CryptoJS.lib.WordArray.create(rawWords.words.slice(4), rawWords.sigBytes - 16);
+
+    // Parse AES key from hex string
+    var key = CryptoJS.enc.Hex.parse(keyHex);
+
+    // Decrypt using AES-CBC with PKCS7 padding
+    var decrypted = CryptoJS.AES.decrypt(
+      { ciphertext: ciphertext },
+      key,
+      { iv: iv, mode: CryptoJS.mode.CBC, padding: CryptoJS.pad.Pkcs7 }
+    );
+
+    var plaintext = decrypted.toString(CryptoJS.enc.Utf8);
+    if (!plaintext) throw new Error("Decryption produced empty result");
+    return plaintext;
+  } catch(e) {
+    console.error("[DECRYPT] Failed:", e.message);
+    return null;
+  }
+}
+
+// ── render ─────────────────────────────────────────────────────────────────
+function getUserColor(username) {
+  // Deterministic color per username (consistent across all clients)
+  var hash = 0;
+  for (var i = 0; i < username.length; i++) {
+    hash = username.charCodeAt(i) + ((hash << 5) - hash);
+  }
+  var hue = Math.abs(hash) % 360;
+  return 'hsl(' + hue + ', 80%, 65%)';
+}
+
+function showMsg(data) {
+  let div=document.createElement("div");
+  div.className="message "+(data.from===myUsername?"sent":"received");
+
+  let html = '';
+  // Show sender name for group messages (WhatsApp-style)
+  if (data.group && data.from !== myUsername) {
+    html += `<div class="group-sender-name" style="color:${getUserColor(data.from)}">${escapeHtml(data.from)}</div>`;
+  } else if (data.group && data.from === myUsername) {
+    html += `<div class="group-sender-name" style="color:#22c55e">You</div>`;
+  }
+
+  html += `
+    ${escapeHtml(data.decrypted)}
+    <div class="time">${data.time}</div>
+    ${data.integrity
+      ? "<div style='color:lightgreen;font-size:11px;'>✔ Verified</div>"
+      : "<div style='color:red;font-size:11px;'>⚠ Tampered</div>"}
+  `;
+  div.innerHTML = html;
+  $id("chat").appendChild(div);
+}
+
+function showCrypto(data) {
+  let div=document.createElement("div"); div.className="crypto-box";
+  let target = data.group ? '🌐 Broadcast' : escapeHtml(data.to);
+  div.innerHTML=`<b>${escapeHtml(data.from)} → ${target}</b><br>🔒 ${escapeHtml(data.encrypted)}`;
+  $id("crypto").prepend(div);
+}
+
+// ── keyboard ───────────────────────────────────────────────────────────────
+$id("message").addEventListener("keydown", e=>{
+  if (e.key==="Enter"){e.preventDefault();send();}
+});
+document.addEventListener("keydown", e=>{
+  if (e.key==="Escape") closeChat();
+});
+$id("message").addEventListener("input", e=>{
+  let v=e.target.value;
+  if (v.length>0) e.target.value=v.charAt(0).toUpperCase()+v.slice(1);
+  // Only emit typing for personal chats, not broadcast
+  if (currentUser && currentUser!=="__broadcast__") socket.emit('typing',{to:currentUser});
+});
+
+// ── Enter key on login/register forms ──────────────────────────────────────
+$id("loginPassword").addEventListener("keydown", e=>{
+  if (e.key==="Enter"){e.preventDefault();login();}
+});
+$id("regPassword").addEventListener("keydown", e=>{
+  if (e.key==="Enter"){e.preventDefault();register();}
+});
+
+// ── error handler ──────────────────────────────────────────────────────────
+socket.on('error', data => {
+  console.error("[SERVER ERROR]", data.msg);
+  $id("status").innerText = data.msg;
+});
+
+// ── connection status ──────────────────────────────────────────────────────
+socket.on('connect', () => {
+  console.log("[SOCKET] Connected:", socket.id);
+});
+socket.on('disconnect', () => {
+  console.log("[SOCKET] Disconnected");
+  if (loggedIn) {
+    $id("status").innerText = "⚠ Disconnected from server...";
+  }
+});
+
+</script>
+</body>
+</html>
